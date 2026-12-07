@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 4.4)
 
 project(
     EqualizerAPO_VST3
-    VERSION 0.1.0
+    VERSION 1.0.1
     DESCRIPTION "EqualizerAPO-VST3 system-wide audio processor for Windows"
     LANGUAGES C CXX RC
 )

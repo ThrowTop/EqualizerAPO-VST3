@@ -68,8 +68,12 @@ if ([string]::IsNullOrWhiteSpace($ConfigFile)) {
         Write-Host "Keeping active configuration:`n$ConfigFile"
     }
     else {
-        $documents = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
-        $ConfigFile = Join-Path $documents 'EqualizerAPO-VST3\config.txt'
+        $programData = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+            $env:ProgramData
+        } else {
+            $installPath
+        }
+        $ConfigFile = Join-Path $programData 'EqualizerAPO-VST3\config.txt'
         Write-Host "Using a new default configuration:`n$ConfigFile"
     }
 }
@@ -128,13 +132,20 @@ if (Test-Path -LiteralPath $upstreamUninstallPath) {
     throw 'Equalizer APO is currently installed. Uninstall it before installing EqualizerAPO-VST3; the products use the same Windows audio registrations.'
 }
 
+$configDirectory = Split-Path -Parent $ConfigFile
 if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) {
-    $configDirectory = Split-Path -Parent $ConfigFile
     New-Item -ItemType Directory -Path $configDirectory -Force | Out-Null
     $initialConfig = "# EqualizerAPO-VST3 configuration`r`nPreamp: 0 dB`r`n"
     [IO.File]::WriteAllText($ConfigFile, $initialConfig, [Text.UTF8Encoding]::new($false))
     Write-Host "Created initial configuration:`n$ConfigFile"
+    if ($configDirectory.StartsWith((Join-Path $env:ProgramData 'EqualizerAPO-VST3'), [StringComparison]::OrdinalIgnoreCase)) {
+        & icacls.exe $configDirectory /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
+    }
 }
+# audiodg.exe runs as NT AUTHORITY\LOCAL SERVICE (S-1-5-19) and must be able
+# to read and watch the active configuration directory and file.
+& icacls.exe $configDirectory /grant '*S-1-5-19:(OI)(CI)RX' /Q | Out-Null
+& icacls.exe $ConfigFile /grant '*S-1-5-19:R' /Q | Out-Null
 
 Write-Host "Preparing EqualizerAPO-VST3 at:`n$installPath"
 
@@ -178,6 +189,28 @@ else {
 
 if (-not (Test-ApoRegistration -Clsid $preMixClsid) -or -not (Test-ApoRegistration -Clsid $postMixClsid)) {
     throw 'APO registration verification failed.'
+}
+
+Write-Host 'Registering automatic device repair scheduled task...'
+$taskProcess = Start-Process `
+    -FilePath $deviceControl `
+    -ArgumentList @('--install-task') `
+    -WorkingDirectory $installPath `
+    -Wait `
+    -PassThru
+if ($taskProcess.ExitCode -ne 0) {
+    throw "DeviceControl.exe --install-task failed with exit code $($taskProcess.ExitCode)."
+}
+
+Write-Host 'Checking existing audio device bindings...'
+$repairProcess = Start-Process `
+    -FilePath $deviceControl `
+    -ArgumentList @('--repair') `
+    -WorkingDirectory $installPath `
+    -Wait `
+    -PassThru
+if ($repairProcess.ExitCode -ne 0) {
+    Write-Warning "DeviceControl.exe --repair exited with code $($repairProcess.ExitCode)."
 }
 
 Write-Host 'Application paths and APO registration are ready.'

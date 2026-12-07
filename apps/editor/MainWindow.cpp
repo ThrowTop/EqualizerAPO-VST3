@@ -41,6 +41,7 @@
 #include "helpers/StringHelper.h"
 #include "helpers/LogHelper.h"
 #include "helpers/ChannelHelper.h"
+#include "devices/DeviceBindingRepair.h"
 #include "Editor/helpers/GUIChannelHelper.h"
 #include "Editor/helpers/GUIHelper.h"
 #include "version.h"
@@ -70,6 +71,22 @@ MainWindow::MainWindow(QDir configDir, QString activeConfigFile, QWidget* parent
 	ui->setupUi(this);
 	resize(GUIHelper::scale(QSize(1024, 768)));
 	connect(ui->actionManageDevices, SIGNAL(triggered()), this, SLOT(manageDevices()));
+
+	QAction* openLogAction = ui->menuSettings->addAction(tr("Open APO log"));
+	connect(openLogAction, &QAction::triggered, this, &MainWindow::openApoLog);
+	traceLoggingAction = ui->menuSettings->addAction(tr("Enable trace logging"));
+	traceLoggingAction->setCheckable(true);
+	bool traceEnabled = false;
+	try
+	{
+		if (RegistryHelper::keyExists(APP_REGPATH) && RegistryHelper::valueExists(APP_REGPATH, L"EnableTrace"))
+			traceEnabled = RegistryHelper::readValue(APP_REGPATH, L"EnableTrace") != L"false";
+	}
+	catch (RegistryException)
+	{
+	}
+	traceLoggingAction->setChecked(traceEnabled);
+	connect(traceLoggingAction, &QAction::toggled, this, &MainWindow::toggleTraceLogging);
 
 	activeConfigLabel = new QLabel(this);
 	activeConfigLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -185,6 +202,73 @@ void MainWindow::doChecks()
 		}
 	}
 
+	if (!activeConfigFile.isEmpty() && QFileInfo::exists(activeConfigFile))
+	{
+		try
+		{
+			ACCESS_MASK fileMask = RegistryHelper::getFileAccessForUser(activeConfigFile.toStdWString(), SECURITY_LOCAL_SERVICE_RID);
+			ACCESS_MASK dirMask = RegistryHelper::getFileAccessForUser(QFileInfo(activeConfigFile).absolutePath().toStdWString(), SECURITY_LOCAL_SERVICE_RID);
+			if ((fileMask & FILE_GENERIC_READ) != FILE_GENERIC_READ || (dirMask & FILE_GENERIC_READ) != FILE_GENERIC_READ)
+			{
+				if (QMessageBox::warning(this, tr("Configuration permissions"),
+					tr("Windows Audio (LOCAL SERVICE) does not have permission to read the active configuration:\n\n%0\n\nEqualizerAPO-VST3 cannot apply effects until read access is granted. Fix permissions now?").arg(activeConfigFile),
+					QMessageBox::Yes, QMessageBox::No) == QMessageBox::Yes)
+				{
+					activateConfig(activeConfigFile, true);
+				}
+			}
+		}
+		catch (RegistryException)
+		{
+		}
+	}
+
+	const wstring bindingsPath = APP_REGPATH L"\\DeviceBindings";
+	if (RegistryHelper::keyExists(bindingsPath))
+	{
+		vector<StoredDeviceBinding> storedBindings;
+		for (const wstring& bindingId : RegistryHelper::enumSubKeys(bindingsPath))
+		{
+			wstring key = bindingsPath + L"\\" + bindingId;
+			if (!RegistryHelper::valueExists(key, L"Selector"))
+				continue;
+			StoredDeviceBinding binding;
+			binding.bindingId = bindingId;
+			binding.selectorText = RegistryHelper::readValue(key, L"Selector");
+			if (RegistryHelper::valueExists(key, L"DesiredInstalled"))
+				binding.desiredInstalled = RegistryHelper::readDWORDValue(key, L"DesiredInstalled") != 0;
+			if (RegistryHelper::valueExists(key, L"LastEndpointGuid"))
+				binding.lastEndpointGuid = RegistryHelper::readValue(key, L"LastEndpointGuid");
+			storedBindings.push_back(std::move(binding));
+		}
+		vector<InstalledEndpointState> states;
+		for (const shared_ptr<AbstractAPOInfo>& info : outputDevices)
+		{
+			if (!info->getEndpointIdentity().endpointGuid.empty())
+				states.push_back({info->getEndpointIdentity(), info->isInstalled(), info->canBeUpgraded(), info->hasChanges(), info->isEnhancementsDisabled()});
+		}
+		for (const shared_ptr<AbstractAPOInfo>& info : inputDevices)
+		{
+			if (!info->getEndpointIdentity().endpointGuid.empty())
+				states.push_back({info->getEndpointIdentity(), info->isInstalled(), info->canBeUpgraded(), info->hasChanges(), info->isEnhancementsDisabled()});
+		}
+		RepairPlan repairPlan = DeviceBindingRepair::plan(storedBindings, states);
+		if (repairPlan.needsAudioChanges)
+		{
+			if (QMessageBox::warning(this, tr("Audio device repair required"),
+				tr("One or more enabled audio devices need EqualizerAPO-VST3 reapplied (for example after a Windows or driver update).\nDo you want to repair them now?"),
+				QMessageBox::Yes, QMessageBox::No) == QMessageBox::Yes)
+			{
+				if (runDeviceRepair())
+				{
+					restart = true;
+					close();
+					return;
+				}
+			}
+		}
+	}
+
 	if (defaultOutputDevice != NULL && !defaultOutputDevice->isInstalled())
 	{
 		QSettings settings(QString::fromWCharArray(EDITOR_REGPATH), QSettings::NativeFormat);
@@ -247,6 +331,105 @@ void MainWindow::manageDevices()
 		restart = true;
 		close();
 	}
+}
+
+void MainWindow::openApoLog()
+{
+	const wstring logPath = L"C:\\Windows\\ServiceProfiles\\LocalService\\AppData\\Local\\Temp\\EqualizerAPO.log";
+	wstring parameters = L"\"" + logPath + L"\"";
+	SHELLEXECUTEINFOW executeInfo = {};
+	executeInfo.cbSize = sizeof(executeInfo);
+	executeInfo.hwnd = (HWND)winId();
+	executeInfo.lpVerb = L"runas";
+	executeInfo.lpFile = L"notepad.exe";
+	executeInfo.lpParameters = parameters.c_str();
+	executeInfo.nShow = SW_SHOWNORMAL;
+	if (!ShellExecuteExW(&executeInfo) && GetLastError() != ERROR_CANCELLED)
+		QMessageBox::critical(this, tr("Error"), tr("Could not open the APO log file:\n\n%0").arg(QString::fromStdWString(logPath)));
+}
+
+void MainWindow::toggleTraceLogging(bool enabled)
+{
+	QString helperPath = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("ConfigControl.exe");
+	if (!QFileInfo::exists(helperPath))
+	{
+		QMessageBox::critical(this, tr("Error"), tr("ConfigControl.exe is missing from the application directory."));
+		traceLoggingAction->blockSignals(true);
+		traceLoggingAction->setChecked(!enabled);
+		traceLoggingAction->blockSignals(false);
+		return;
+	}
+
+	wstring helper = QDir::toNativeSeparators(helperPath).toStdWString();
+	wstring parameters = enabled ? L"--trace on" : L"--trace off";
+	SHELLEXECUTEINFOW executeInfo = {};
+	executeInfo.cbSize = sizeof(executeInfo);
+	executeInfo.fMask = SEE_MASK_NOCLOSEPROCESS;
+	executeInfo.hwnd = (HWND)winId();
+	executeInfo.lpVerb = L"runas";
+	executeInfo.lpFile = helper.c_str();
+	executeInfo.lpParameters = parameters.c_str();
+	executeInfo.nShow = SW_HIDE;
+
+	bool ok = false;
+	if (ShellExecuteExW(&executeInfo))
+	{
+		WaitForSingleObject(executeInfo.hProcess, INFINITE);
+		DWORD exitCode = 1;
+		GetExitCodeProcess(executeInfo.hProcess, &exitCode);
+		CloseHandle(executeInfo.hProcess);
+		ok = (exitCode == 0);
+	}
+	else if (GetLastError() != ERROR_CANCELLED)
+	{
+		QMessageBox::critical(this, tr("Error"), tr("Could not start the elevated configuration helper."));
+	}
+
+	if (!ok)
+	{
+		traceLoggingAction->blockSignals(true);
+		traceLoggingAction->setChecked(!enabled);
+		traceLoggingAction->blockSignals(false);
+	}
+}
+
+bool MainWindow::runDeviceRepair()
+{
+	QString helperPath = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("DeviceControl.exe");
+	if (!QFileInfo::exists(helperPath))
+	{
+		QMessageBox::critical(this, tr("Error"), tr("DeviceControl.exe is missing from the application directory."));
+		return false;
+	}
+
+	wstring helper = QDir::toNativeSeparators(helperPath).toStdWString();
+	wstring parameters = L"--repair";
+	SHELLEXECUTEINFOW executeInfo = {};
+	executeInfo.cbSize = sizeof(executeInfo);
+	executeInfo.fMask = SEE_MASK_NOCLOSEPROCESS;
+	executeInfo.hwnd = (HWND)winId();
+	executeInfo.lpVerb = L"runas";
+	executeInfo.lpFile = helper.c_str();
+	executeInfo.lpParameters = parameters.c_str();
+	executeInfo.nShow = SW_HIDE;
+
+	if (!ShellExecuteExW(&executeInfo))
+	{
+		if (GetLastError() != ERROR_CANCELLED)
+			QMessageBox::critical(this, tr("Error"), tr("Could not start the elevated device helper."));
+		return false;
+	}
+
+	WaitForSingleObject(executeInfo.hProcess, INFINITE);
+	DWORD exitCode = 1;
+	GetExitCodeProcess(executeInfo.hProcess, &exitCode);
+	CloseHandle(executeInfo.hProcess);
+	if (exitCode != 0)
+	{
+		QMessageBox::critical(this, tr("Error"), tr("The audio devices could not be repaired automatically."));
+		return false;
+	}
+	return true;
 }
 
 void MainWindow::load(QString path)
@@ -683,9 +866,9 @@ void MainWindow::on_actionSetActiveConfig_triggered()
 	activateConfig(path);
 }
 
-bool MainWindow::activateConfig(const QString& path)
+bool MainWindow::activateConfig(const QString& path, bool skipPrompt)
 {
-	if (QMessageBox::question(this, tr("Change active APO configuration"),
+	if (!skipPrompt && QMessageBox::question(this, tr("Change active APO configuration"),
 		tr("Make this file active in the system APO?\n\n%0\n\nWindows Audio will restart briefly so every audio process loads the new entry file.").arg(path)) != QMessageBox::Yes)
 		return false;
 

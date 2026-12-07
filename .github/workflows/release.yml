@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0). Defaults to v<CMakeLists version>."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $cmakeText = Get-Content -Raw CMakeLists.txt
+          if ($cmakeText -notmatch '(?m)^\s*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw 'Could not parse project VERSION from CMakeLists.txt.'
+          }
+          $version = $Matches[1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.tag }}')) {
+            $tag = '${{ inputs.tag }}'.Trim()
+          } else {
+            $tag = "v$version"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Building EqualizerAPO-VST3 $version for release tag $tag"
+
+      - name: Bootstrap pinned dependencies
+        shell: pwsh
+        run: tools/bootstrap-dependencies.ps1
+
+      - name: Configure
+        shell: pwsh
+        run: >-
+          cmake --preset default
+          -DEAPO_SIMD=BASELINE
+          -DEAPO_BUILD_BENCHMARK=OFF
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build --preset release
+
+      - name: Test
+        shell: pwsh
+        run: ctest --test-dir build/vs2026 -C Release --output-on-failure
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --version=3.12.0 --yes --no-progress
+
+      - name: Build installer and portable release artifacts
+        shell: pwsh
+        run: cmake --build --preset release-artifacts
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $files = @(
+            "dist/EqualizerAPO-VST3-${{ steps.meta.outputs.version }}-setup.exe",
+            "dist/EqualizerAPO-VST3-${{ steps.meta.outputs.version }}.zip"
+          ) | Where-Object { Test-Path -LiteralPath $_ }
+          if (-not $files) {
+            throw 'No release artifacts were found in dist/.'
+          }
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $file)"
+          }
+          $lines | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $version = '${{ steps.meta.outputs.version }}'
+          $assets = @(
+            "dist/EqualizerAPO-VST3-$version-setup.exe",
+            "dist/EqualizerAPO-VST3-$version.zip",
+            "dist/SHA256SUMS.txt"
+          ) | Where-Object { Test-Path -LiteralPath $_ }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets `
+              --title "EqualizerAPO-VST3 $tag" `
+              --generate-notes
+          }

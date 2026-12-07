@@ -63,6 +63,8 @@ private slots:
 	void channelConfigurationSelected(int index);
 	void linesChanged();
 	void manageDevices();
+	void openApoLog();
+	void toggleTraceLogging(bool enabled);
 	void tabDoubleClicked(int index);
 
 	bool on_tabWidget_tabCloseRequested(int index);
@@ -105,7 +107,8 @@ private:
 	void updateRecentFiles();
 	void updateActiveConfigUi();
 	bool isActiveConfig(const QString& path) const;
-	bool activateConfig(const QString& path);
+	bool activateConfig(const QString& path, bool skipPrompt = false);
+	bool runDeviceRepair();
 	template<class T> QList<T> toQList(const std::vector<T>& vector);
 
 	Ui::MainWindow* ui;
@@ -113,6 +116,7 @@ private:
 	QDir configDir;
 	QString activeConfigFile;
 	QLabel* activeConfigLabel;
+	QAction* traceLoggingAction;
 	QCheckBox* instantModeCheckBox;
 	QComboBox* deviceComboBox;
 	QComboBox* channelConfigurationComboBox;

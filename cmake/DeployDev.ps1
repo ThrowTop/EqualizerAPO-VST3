@@ -172,6 +172,12 @@ if ($sourceHash -ne $installedHash) {
     throw 'Deployment verification failed: installed EqualizerAPO.dll does not match the build.'
 }
 
+Write-Host 'Registering automatic device repair scheduled task...'
+$taskSetup = Start-Process -FilePath (Join-Path $InstallDir 'DeviceControl.exe') -ArgumentList @('--install-task') -WorkingDirectory $InstallDir -Wait -PassThru
+if ($taskSetup.ExitCode -ne 0) {
+    throw "DeviceControl.exe --install-task failed with exit code $($taskSetup.ExitCode)."
+}
+
 Write-Host 'Development deployment complete. No reboot is required.'
 Write-Host "Active configuration: $ConfigFile"
 Stop-Transcript | Out-Null

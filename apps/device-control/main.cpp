@@ -1,11 +1,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <shellapi.h>
+#include <comdef.h>
 #include <objbase.h>
+#include <shellapi.h>
+#include <taskschd.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -13,12 +17,14 @@
 #include "AbstractAPOInfo.h"
 #include "DeviceAPOInfo.h"
 #include "VoicemeeterAPOInfo.h"
-#include "helpers/RegistryHelper.h"
-#include "helpers/ServiceHelper.h"
-#include "helpers/StringHelper.h"
+#include "devices/DeviceBindingRepair.h"
 #include "devices/DeviceIdentityResolver.h"
 #include "devices/EndpointIdentityProvider.h"
 #include "devices/StableDeviceSelector.h"
+#include "helpers/RegistryHelper.h"
+#include "helpers/ScopeGuard.h"
+#include "helpers/ServiceHelper.h"
+#include "helpers/StringHelper.h"
 
 using namespace std;
 
@@ -34,6 +40,8 @@ struct DeviceRequest
 };
 
 const wstring bindingsPath = APP_REGPATH L"\\DeviceBindings";
+const wchar_t* repairTaskName = L"EqualizerAPO-VST3 Device Repair";
+const wchar_t* deviceControlMutexName = L"Global\\EqualizerAPO_DeviceControl_Mutex";
 
 int fail(const wstring& message)
 {
@@ -41,10 +49,53 @@ int fail(const wstring& message)
 	return 1;
 }
 
-vector<shared_ptr<AbstractAPOInfo>> loadDevices()
+void setWorkingDirectoryToExecutable()
 {
-	vector<shared_ptr<AbstractAPOInfo>> devices = DeviceAPOInfo::loadAllInfos(false);
-	vector<shared_ptr<AbstractAPOInfo>> inputs = DeviceAPOInfo::loadAllInfos(true);
+	wchar_t executablePath[MAX_PATH] = {};
+	if (GetModuleFileNameW(NULL, executablePath, MAX_PATH) != 0)
+	{
+		filesystem::path dir = filesystem::path(executablePath).parent_path();
+		SetCurrentDirectoryW(dir.c_str());
+	}
+}
+
+class ScopedDeviceControlMutex
+{
+public:
+	explicit ScopedDeviceControlMutex(DWORD timeoutMs = INFINITE)
+	{
+		handle = CreateMutexW(NULL, FALSE, deviceControlMutexName);
+		if (handle != NULL)
+		{
+			DWORD waitResult = WaitForSingleObject(handle, timeoutMs);
+			acquired = (waitResult == WAIT_OBJECT_0 || waitResult == WAIT_ABANDONED);
+		}
+	}
+
+	~ScopedDeviceControlMutex()
+	{
+		if (handle != NULL)
+		{
+			if (acquired)
+				ReleaseMutex(handle);
+			CloseHandle(handle);
+		}
+	}
+
+	bool isAcquired() const
+	{
+		return acquired;
+	}
+
+private:
+	HANDLE handle = NULL;
+	bool acquired = false;
+};
+
+vector<shared_ptr<AbstractAPOInfo>> loadDevices(bool includeVoicemeeter = true)
+{
+	vector<shared_ptr<AbstractAPOInfo>> devices = DeviceAPOInfo::loadAllInfos(false, includeVoicemeeter);
+	vector<shared_ptr<AbstractAPOInfo>> inputs = DeviceAPOInfo::loadAllInfos(true, includeVoicemeeter);
 	devices.insert(devices.end(), inputs.begin(), inputs.end());
 	return devices;
 }
@@ -121,6 +172,21 @@ wstring utcTimestamp()
 	return buffer;
 }
 
+void writeBindingRecord(const StableDeviceSelector& selector, bool desiredInstalled, const EndpointIdentity& endpoint)
+{
+	wstring key = bindingsPath + L"\\" + selector.bindingId;
+	if (!RegistryHelper::keyExists(bindingsPath))
+		RegistryHelper::createKey(bindingsPath);
+	if (!RegistryHelper::keyExists(key))
+		RegistryHelper::createKey(key);
+	StableDeviceSelector currentSelector = selector;
+	currentSelector.snapshot = endpoint;
+	RegistryHelper::writeValue(key, L"Selector", StableDeviceSelectorCodec::serialize(currentSelector));
+	RegistryHelper::writeDWORDValue(key, L"DesiredInstalled", desiredInstalled ? 1 : 0);
+	RegistryHelper::writeValue(key, L"LastEndpointGuid", endpoint.endpointGuid);
+	RegistryHelper::writeValue(key, L"LastSeenUtc", utcTimestamp());
+}
+
 void persistInstallBinding(const DeviceRequest& request, const EndpointIdentity& endpoint)
 {
 	if (!request.stable)
@@ -128,16 +194,7 @@ void persistInstallBinding(const DeviceRequest& request, const EndpointIdentity&
 	wstring key = bindingsPath + L"\\" + request.selector.bindingId;
 	if (!request.install && !RegistryHelper::keyExists(key))
 		return;
-	if (!RegistryHelper::keyExists(bindingsPath))
-		RegistryHelper::createKey(bindingsPath);
-	if (!RegistryHelper::keyExists(key))
-		RegistryHelper::createKey(key);
-	StableDeviceSelector currentSelector = request.selector;
-	currentSelector.snapshot = endpoint;
-	RegistryHelper::writeValue(key, L"Selector", StableDeviceSelectorCodec::serialize(currentSelector));
-	RegistryHelper::writeDWORDValue(key, L"DesiredInstalled", request.install ? 1 : 0);
-	RegistryHelper::writeValue(key, L"LastEndpointGuid", endpoint.endpointGuid);
-	RegistryHelper::writeValue(key, L"LastSeenUtc", utcTimestamp());
+	writeBindingRecord(request.selector, request.install, endpoint);
 }
 
 void disableBindingsForEndpoint(const wstring& endpointGuid, const vector<EndpointIdentity>& catalog)
@@ -163,30 +220,295 @@ bool repairRegistration()
 	if (DeviceAPOInfo::checkAPORegistration(false))
 		return false;
 
-	wchar_t executablePath[MAX_PATH];
+	wchar_t executablePath[MAX_PATH] = {};
 	if (GetModuleFileNameW(NULL, executablePath, MAX_PATH) == 0)
 		throw runtime_error("Could not locate DeviceControl.exe.");
 	filesystem::path dllPath = filesystem::path(executablePath).parent_path() / L"EqualizerAPO.dll";
 	if (!filesystem::is_regular_file(dllPath))
 		throw runtime_error("EqualizerAPO.dll is missing from the application directory.");
 
-	wstring parameters = L"/s \"" + dllPath.wstring() + L"\"";
-	SHELLEXECUTEINFOW executeInfo = {};
-	executeInfo.cbSize = sizeof(executeInfo);
-	executeInfo.fMask = SEE_MASK_NOCLOSEPROCESS;
-	executeInfo.lpVerb = L"open";
-	executeInfo.lpFile = L"regsvr32.exe";
-	executeInfo.lpParameters = parameters.c_str();
-	executeInfo.nShow = SW_HIDE;
-	if (!ShellExecuteExW(&executeInfo))
+	wchar_t systemDir[MAX_PATH] = {};
+	UINT sysLen = GetSystemDirectoryW(systemDir, MAX_PATH);
+	if (sysLen == 0 || sysLen >= MAX_PATH)
+		throw runtime_error("Could not locate System32.");
+	filesystem::path regsvrPath = filesystem::path(systemDir) / L"regsvr32.exe";
+
+	wstring commandLine = L"\"" + regsvrPath.wstring() + L"\" /s \"" + dllPath.wstring() + L"\"";
+	STARTUPINFOW startupInfo = {};
+	startupInfo.cb = sizeof(startupInfo);
+	startupInfo.dwFlags = STARTF_USESHOWWINDOW;
+	startupInfo.wShowWindow = SW_HIDE;
+	PROCESS_INFORMATION processInfo = {};
+	if (!CreateProcessW(regsvrPath.c_str(), commandLine.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startupInfo, &processInfo))
 		throw runtime_error("Could not start regsvr32.exe.");
-	WaitForSingleObject(executeInfo.hProcess, INFINITE);
+	WaitForSingleObject(processInfo.hProcess, INFINITE);
 	DWORD exitCode = 1;
-	GetExitCodeProcess(executeInfo.hProcess, &exitCode);
-	CloseHandle(executeInfo.hProcess);
+	GetExitCodeProcess(processInfo.hProcess, &exitCode);
+	CloseHandle(processInfo.hThread);
+	CloseHandle(processInfo.hProcess);
 	if (exitCode != 0 || !DeviceAPOInfo::checkAPORegistration(false))
 		throw runtime_error("EqualizerAPO.dll registration failed.");
 	return true;
+}
+
+vector<StoredDeviceBinding> readStoredBindings()
+{
+	vector<StoredDeviceBinding> bindings;
+	if (!RegistryHelper::keyExists(bindingsPath))
+		return bindings;
+
+	for (const wstring& bindingId : RegistryHelper::enumSubKeys(bindingsPath))
+	{
+		wstring key = bindingsPath + L"\\" + bindingId;
+		if (!RegistryHelper::valueExists(key, L"Selector"))
+			continue;
+
+		StoredDeviceBinding binding;
+		binding.bindingId = bindingId;
+		binding.selectorText = RegistryHelper::readValue(key, L"Selector");
+		if (RegistryHelper::valueExists(key, L"DesiredInstalled"))
+			binding.desiredInstalled = RegistryHelper::readDWORDValue(key, L"DesiredInstalled") != 0;
+		if (RegistryHelper::valueExists(key, L"LastEndpointGuid"))
+			binding.lastEndpointGuid = RegistryHelper::readValue(key, L"LastEndpointGuid");
+		bindings.push_back(std::move(binding));
+	}
+	return bindings;
+}
+
+wstring xmlEscape(const wstring& value)
+{
+	wstring out;
+	out.reserve(value.size());
+	for (wchar_t ch : value)
+	{
+		switch (ch)
+		{
+		case L'&': out += L"&amp;"; break;
+		case L'<': out += L"&lt;"; break;
+		case L'>': out += L"&gt;"; break;
+		case L'"': out += L"&quot;"; break;
+		case L'\'': out += L"&apos;"; break;
+		default: out.push_back(ch); break;
+		}
+	}
+	return out;
+}
+
+filesystem::path resolveTaskExecutablePath(bool preferInstallPath)
+{
+	wchar_t currentExe[MAX_PATH] = {};
+	if (GetModuleFileNameW(NULL, currentExe, MAX_PATH) == 0)
+		throw runtime_error("Could not resolve DeviceControl.exe path.");
+	filesystem::path currentPath = filesystem::path(currentExe).lexically_normal();
+
+	if (preferInstallPath && RegistryHelper::keyExists(APP_REGPATH) && RegistryHelper::valueExists(APP_REGPATH, L"InstallPath"))
+	{
+		filesystem::path installExe = filesystem::path(RegistryHelper::readValue(APP_REGPATH, L"InstallPath")) / L"DeviceControl.exe";
+		error_code ec;
+		if (filesystem::is_regular_file(installExe, ec))
+			return installExe.lexically_normal();
+	}
+	return currentPath;
+}
+
+void installRepairTask(bool preferInstallPath)
+{
+	HRESULT hr = CoInitializeSecurity(NULL, -1, NULL, NULL,
+		RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, 0, NULL);
+	if (FAILED(hr) && hr != RPC_E_TOO_LATE)
+		throw runtime_error("CoInitializeSecurity failed.");
+
+	ITaskService* taskService = NULL;
+	hr = CoCreateInstance(CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, IID_ITaskService, reinterpret_cast<void**>(&taskService));
+	if (FAILED(hr) || taskService == NULL)
+		throw runtime_error("Could not connect to Windows Task Scheduler.");
+	SCOPE_EXIT{ taskService->Release(); };
+
+	hr = taskService->Connect(_variant_t(), _variant_t(), _variant_t(), _variant_t());
+	if (FAILED(hr))
+		throw runtime_error("ITaskService::Connect failed.");
+
+	ITaskFolder* rootFolder = NULL;
+	hr = taskService->GetFolder(_bstr_t(L"\\"), &rootFolder);
+	if (FAILED(hr) || rootFolder == NULL)
+		throw runtime_error("ITaskService::GetFolder failed.");
+	SCOPE_EXIT{ rootFolder->Release(); };
+
+	filesystem::path exePath = resolveTaskExecutablePath(preferInstallPath);
+	wstring escapedCommand = xmlEscape(exePath.wstring());
+	wstring escapedWorkDir = xmlEscape(exePath.parent_path().wstring());
+
+	wstring taskXml =
+		L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+		L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+		L"  <RegistrationInfo>\r\n"
+		L"    <Description>Automatically reapplies EqualizerAPO-VST3 audio endpoint installations after Windows or driver updates.</Description>\r\n"
+		L"  </RegistrationInfo>\r\n"
+		L"  <Triggers>\r\n"
+		L"    <BootTrigger>\r\n"
+		L"      <Enabled>true</Enabled>\r\n"
+		L"      <Delay>PT15S</Delay>\r\n"
+		L"    </BootTrigger>\r\n"
+		L"    <EventTrigger>\r\n"
+		L"      <Enabled>true</Enabled>\r\n"
+		L"      <Delay>PT5S</Delay>\r\n"
+		L"      <Subscription>&lt;QueryList&gt;&lt;Query Id=\"0\" Path=\"System\"&gt;&lt;Select Path=\"System\"&gt;*[System[(Provider[@Name='Microsoft-Windows-WindowsUpdateClient'] and EventID=19) or (Provider[@Name='Microsoft-Windows-UserPnp'] and EventID=20001)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>\r\n"
+		L"    </EventTrigger>\r\n"
+		L"  </Triggers>\r\n"
+		L"  <Principals>\r\n"
+		L"    <Principal id=\"System\">\r\n"
+		L"      <UserId>S-1-5-18</UserId>\r\n"
+		L"      <RunLevel>HighestAvailable</RunLevel>\r\n"
+		L"    </Principal>\r\n"
+		L"  </Principals>\r\n"
+		L"  <Settings>\r\n"
+		L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+		L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+		L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+		L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
+		L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
+		L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n"
+		L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n"
+		L"    <Enabled>true</Enabled>\r\n"
+		L"    <Hidden>false</Hidden>\r\n"
+		L"    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>\r\n"
+		L"  </Settings>\r\n"
+		L"  <Actions Context=\"System\">\r\n"
+		L"    <Exec>\r\n"
+		L"      <Command>" + escapedCommand + L"</Command>\r\n"
+		L"      <Arguments>--repair</Arguments>\r\n"
+		L"      <WorkingDirectory>" + escapedWorkDir + L"</WorkingDirectory>\r\n"
+		L"    </Exec>\r\n"
+		L"  </Actions>\r\n"
+		L"</Task>\r\n";
+
+	IRegisteredTask* registeredTask = NULL;
+	hr = rootFolder->RegisterTask(
+		_bstr_t(repairTaskName),
+		_bstr_t(taskXml.c_str()),
+		TASK_CREATE_OR_UPDATE,
+		_variant_t(L"SYSTEM"),
+		_variant_t(),
+		TASK_LOGON_SERVICE_ACCOUNT,
+		_variant_t(L""),
+		&registeredTask);
+	if (FAILED(hr))
+		throw runtime_error("ITaskFolder::RegisterTask failed.");
+	if (registeredTask != NULL)
+		registeredTask->Release();
+}
+
+void uninstallRepairTask()
+{
+	HRESULT hr = CoInitializeSecurity(NULL, -1, NULL, NULL,
+		RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, 0, NULL);
+	if (FAILED(hr) && hr != RPC_E_TOO_LATE)
+		throw runtime_error("CoInitializeSecurity failed.");
+
+	ITaskService* taskService = NULL;
+	hr = CoCreateInstance(CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, IID_ITaskService, reinterpret_cast<void**>(&taskService));
+	if (FAILED(hr) || taskService == NULL)
+		return;
+	SCOPE_EXIT{ taskService->Release(); };
+
+	if (FAILED(taskService->Connect(_variant_t(), _variant_t(), _variant_t(), _variant_t())))
+		return;
+
+	ITaskFolder* rootFolder = NULL;
+	if (FAILED(taskService->GetFolder(_bstr_t(L"\\"), &rootFolder)) || rootFolder == NULL)
+		return;
+	SCOPE_EXIT{ rootFolder->Release(); };
+
+	rootFolder->DeleteTask(_bstr_t(repairTaskName), 0);
+}
+
+int repairBindings()
+{
+	ScopedDeviceControlMutex mutex(30000);
+	if (!mutex.isAcquired())
+		return 0;
+
+	vector<shared_ptr<AbstractAPOInfo>> devices = loadDevices(false);
+	vector<InstalledEndpointState> states;
+	states.reserve(devices.size());
+	for (const shared_ptr<AbstractAPOInfo>& info : devices)
+	{
+		const EndpointIdentity& endpoint = info->getEndpointIdentity();
+		if (endpoint.endpointGuid.empty())
+			continue;
+		InstalledEndpointState state;
+		state.endpoint = endpoint;
+		state.installed = info->isInstalled();
+		state.canBeUpgraded = info->canBeUpgraded();
+		state.hasChanges = info->hasChanges();
+		state.enhancementsDisabled = info->isEnhancementsDisabled();
+		states.push_back(std::move(state));
+	}
+
+	vector<StoredDeviceBinding> bindings = readStoredBindings();
+	RepairPlan plan = DeviceBindingRepair::plan(bindings, states);
+
+	for (const EndpointIdentity& unbound : plan.unboundInstalledEndpoints)
+	{
+		StableDeviceSelector selector;
+		selector.bindingId = StableDeviceSelectorCodec::createBindingId();
+		selector.snapshot = unbound;
+		selector.allowNameFallback = unbound.formFactor.has_value();
+		writeBindingRecord(selector, true, unbound);
+		plan.hasActiveBindings = true;
+	}
+
+	if (!plan.hasActiveBindings)
+		return 0;
+
+	bool audioChanged = !DeviceAPOInfo::checkProtectedAudioDG(true);
+	audioChanged = repairRegistration() || audioChanged;
+
+	for (const RepairPlanItem& item : plan.items)
+	{
+		if (item.action == RepairActionKind::SkipMissing
+			|| item.action == RepairActionKind::SkipAmbiguous
+			|| item.action == RepairActionKind::SkipInvalid
+			|| item.action == RepairActionKind::SkipConflict)
+			continue;
+
+		if (item.action == RepairActionKind::None)
+		{
+			if (item.metadataChanged)
+				writeBindingRecord(item.updatedSelector, true, item.updatedSelector.snapshot);
+			continue;
+		}
+
+		bool targetInput = item.targetFlow == AudioDataFlow::Capture;
+		auto it = find_if(devices.begin(), devices.end(), [&](const shared_ptr<AbstractAPOInfo>& info) {
+			return info->isInput() == targetInput && equalGuid(info->getDeviceGuid(), item.targetEndpointGuid);
+		});
+		if (it == devices.end())
+			continue;
+
+		const shared_ptr<AbstractAPOInfo>& info = *it;
+		try
+		{
+			if (item.action == RepairActionKind::Install)
+			{
+				info->install();
+				audioChanged = true;
+			}
+			else if (item.action == RepairActionKind::Reinstall)
+			{
+				info->reinstall();
+				audioChanged = true;
+			}
+			writeBindingRecord(item.updatedSelector, true, info->getEndpointIdentity());
+		}
+		catch (...)
+		{
+		}
+	}
+
+	if (audioChanged)
+		ServiceHelper::restartService(L"AudioSrv");
+	return 0;
 }
 
 int applyRequests(const vector<DeviceRequest>& requests)
@@ -223,40 +545,62 @@ int applyRequests(const vector<DeviceRequest>& requests)
 		operations.push_back({*it, &request});
 	}
 
-	bool changed = !DeviceAPOInfo::checkProtectedAudioDG(true);
-	changed = repairRegistration() || changed;
-	for (const auto& operation : operations)
+	bool anyDesiredInstall = false;
 	{
-		const shared_ptr<AbstractAPOInfo>& info = operation.info;
-		bool install = operation.request->install;
-		if (install && !info->isInstalled())
+		ScopedDeviceControlMutex mutex(30000);
+		if (!mutex.isAcquired())
+			return fail(L"Another device management operation is currently in progress. Please try again.");
+		bool changed = !DeviceAPOInfo::checkProtectedAudioDG(true);
+		changed = repairRegistration() || changed;
+		for (const auto& operation : operations)
 		{
-			info->install();
-			changed = true;
+			const shared_ptr<AbstractAPOInfo>& info = operation.info;
+			bool install = operation.request->install;
+			if (install)
+				anyDesiredInstall = true;
+			if (install && !info->isInstalled())
+			{
+				info->install();
+				changed = true;
+			}
+			else if (!install && info->isInstalled())
+			{
+				info->uninstall();
+				changed = true;
+			}
+			else if (install && (info->canBeUpgraded() || info->hasChanges() || info->isEnhancementsDisabled()))
+			{
+				info->reinstall();
+				changed = true;
+			}
+			if (!install)
+				disableBindingsForEndpoint(info->getDeviceGuid(), catalog);
+			persistInstallBinding(*operation.request, info->getEndpointIdentity());
 		}
-		else if (!install && info->isInstalled())
-		{
-			info->uninstall();
-			changed = true;
-		}
-		else if (install && (info->canBeUpgraded() || info->hasChanges() || info->isEnhancementsDisabled()))
-		{
-			info->reinstall();
-			changed = true;
-		}
-		if (!install)
-			disableBindingsForEndpoint(info->getDeviceGuid(), catalog);
-		persistInstallBinding(*operation.request, info->getEndpointIdentity());
+
+		VoicemeeterAPOInfo::ensureVoicemeeterClientRunning();
+		if (changed)
+			ServiceHelper::restartService(L"AudioSrv");
 	}
 
-	VoicemeeterAPOInfo::ensureVoicemeeterClientRunning();
-	if (changed)
-		ServiceHelper::restartService(L"AudioSrv");
+	if (anyDesiredInstall)
+	{
+		try
+		{
+			installRepairTask(true);
+		}
+		catch (...)
+		{
+		}
+	}
 	return 0;
 }
 
 int uninstallAll()
 {
+	ScopedDeviceControlMutex mutex(30000);
+	if (!mutex.isAcquired())
+		return fail(L"Another device management operation is currently in progress. Please try again.");
 	vector<shared_ptr<AbstractAPOInfo>> devices = loadDevices();
 	bool changed = false;
 	for (const shared_ptr<AbstractAPOInfo>& info : devices)
@@ -289,6 +633,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 	if (arguments == NULL)
 		return fail(L"Could not read the command line.");
 
+	setWorkingDirectoryToExecutable();
 	HRESULT comResult = CoInitializeEx(NULL, COINIT_MULTITHREADED);
 	int result = 1;
 	try
@@ -305,27 +650,47 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 		{
 			result = uninstallAll();
 		}
+		else if (argumentCount == 2 && wcscmp(arguments[1], L"--repair") == 0)
+		{
+			result = repairBindings();
+		}
+		else if (argumentCount == 2 && wcscmp(arguments[1], L"--install-task") == 0)
+		{
+			installRepairTask(false);
+			result = 0;
+		}
+		else if (argumentCount == 2 && wcscmp(arguments[1], L"--uninstall-task") == 0)
+		{
+			uninstallRepairTask();
+			result = 0;
+		}
 		else
 		{
-			result = fail(L"Expected --apply <request-file> or --uninstall-all.");
+			result = fail(L"Expected --apply <request-file>, --repair, --install-task, --uninstall-task, or --uninstall-all.");
 		}
 	}
 	catch (RegistryException e)
 	{
-		result = fail(e.getMessage());
+		if (argumentCount >= 2 && (wcscmp(arguments[1], L"--apply") == 0 || wcscmp(arguments[1], L"--uninstall-all") == 0))
+			result = fail(e.getMessage());
 	}
 	catch (ServiceException e)
 	{
-		result = fail(L"Windows Audio could not be restarted:\n\n" + e.getMessage());
+		if (argumentCount >= 2 && (wcscmp(arguments[1], L"--apply") == 0 || wcscmp(arguments[1], L"--uninstall-all") == 0))
+			result = fail(L"Windows Audio could not be restarted:\n\n" + e.getMessage());
 	}
 	catch (DeviceException e)
 	{
-		result = fail(e.getMessage());
+		if (argumentCount >= 2 && (wcscmp(arguments[1], L"--apply") == 0 || wcscmp(arguments[1], L"--uninstall-all") == 0))
+			result = fail(e.getMessage());
 	}
 	catch (const exception& e)
 	{
-		string message = e.what();
-		result = fail(wstring(message.begin(), message.end()));
+		if (argumentCount >= 2 && (wcscmp(arguments[1], L"--apply") == 0 || wcscmp(arguments[1], L"--uninstall-all") == 0))
+		{
+			string message = e.what();
+			result = fail(wstring(message.begin(), message.end()));
+		}
 	}
 
 	LocalFree(arguments);

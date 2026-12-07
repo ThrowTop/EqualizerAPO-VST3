@@ -114,14 +114,17 @@ void VoicemeeterAPOInfo::prependInfos(vector<shared_ptr<AbstractAPOInfo>>& list)
 	{
 		// Voicemeeter was uninstalled but Voicemeeter Client might still be installed
 		wstring startupFilePath = getStartupPath();
-		wstring argString = getLinkArgs(startupFilePath);
-		vector<wstring> args = splitArgs(argString);
-
-		int i = 0;
-		for (wstring arg : args)
+		if (!startupFilePath.empty())
 		{
-			shared_ptr<AbstractAPOInfo> info = *list.insert(list.begin() + i, make_shared<VoicemeeterAPOInfo>(arg, false));
-			i++;
+			wstring argString = getLinkArgs(startupFilePath);
+			vector<wstring> args = splitArgs(argString);
+
+			int i = 0;
+			for (wstring arg : args)
+			{
+				shared_ptr<AbstractAPOInfo> info = *list.insert(list.begin() + i, make_shared<VoicemeeterAPOInfo>(arg, false));
+				i++;
+			}
 		}
 	}
 }
@@ -296,8 +299,14 @@ void VoicemeeterAPOInfo::reinstall()
 
 wstring VoicemeeterAPOInfo::getStartupPath()
 {
-	PWSTR startupPath;
-	SHGetKnownFolderPath(FOLDERID_Startup, KF_FLAG_DONT_UNEXPAND, NULL, &startupPath);
+	PWSTR startupPath = nullptr;
+	HRESULT hr = SHGetKnownFolderPath(FOLDERID_Startup, KF_FLAG_DONT_UNEXPAND, NULL, &startupPath);
+	if (FAILED(hr) || startupPath == nullptr)
+	{
+		if (startupPath != nullptr)
+			CoTaskMemFree(startupPath);
+		return L"";
+	}
 	wstring result(startupPath);
 
 	CoTaskMemFree(startupPath);
@@ -339,6 +348,8 @@ void VoicemeeterAPOInfo::createLink(const wstring& lnkPath, const wstring& path,
 wstring VoicemeeterAPOInfo::getLinkArgs(const wstring& lnkPath, wstring* path)
 {
 	wstring result;
+	if (lnkPath.empty())
+		return result;
 
 	IShellLink* shellLink;
 	HRESULT hr = CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_IShellLink, (LPVOID*)&shellLink);
