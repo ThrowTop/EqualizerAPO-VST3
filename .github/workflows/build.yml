@@ -29,7 +29,7 @@ jobs:
         shell: pwsh
         run: >-
           cmake --preset default
-          -DEAPO_SIMD=BASELINE
+          -DEAPO_SIMD=AVX2
           -DEAPO_BUILD_BENCHMARK=OFF
 
       - name: Build

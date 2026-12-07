@@ -77,7 +77,7 @@ set(SMTG_CREATE_MODULE_INFO OFF CACHE BOOL "" FORCE)
 set(SMTG_RUN_VST_VALIDATOR OFF CACHE BOOL "" FORCE)
 add_subdirectory("${EAPO_VST3_SDK_ROOT}" "${CMAKE_BINARY_DIR}/.vst3sdk" EXCLUDE_FROM_ALL)
 
-set(EAPO_SIMD "BASELINE" CACHE STRING
+set(EAPO_SIMD "AVX2" CACHE STRING
     "DSP instruction set: BASELINE, SSE2, AVX, AVX2, AVX512, or AVX512_256")
 set(EAPO_DEV_CONFIG_FILE "" CACHE FILEPATH
     "Absolute .txt entry file selected by the development deploy target")

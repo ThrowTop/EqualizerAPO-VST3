@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0). Defaults to v<CMakeLists version>."
+        description: "Release tag (e.g. v1.0.1). Defaults to v<CMakeLists version>."
         required: false
         type: string
 
@@ -19,9 +19,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows-x64:
+  build:
     runs-on: windows-2025-vs2026
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - simd: AVX2
+            suffix: ""
+          - simd: AVX512_256
+            suffix: "-avx512"
+
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
 
     steps:
       - name: Check out source
@@ -45,17 +57,17 @@ jobs:
           }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Building EqualizerAPO-VST3 $version for release tag $tag"
+          Write-Host "Building EqualizerAPO-VST3 $version (${{ matrix.simd }}) for release tag $tag"
 
       - name: Bootstrap pinned dependencies
         shell: pwsh
         run: tools/bootstrap-dependencies.ps1
 
-      - name: Configure
+      - name: Configure (${{ matrix.simd }})
         shell: pwsh
         run: >-
           cmake --preset default
-          -DEAPO_SIMD=BASELINE
+          -DEAPO_SIMD=${{ matrix.simd }}
           -DEAPO_BUILD_BENCHMARK=OFF
 
       - name: Build
@@ -64,7 +76,16 @@ jobs:
 
       - name: Test
         shell: pwsh
-        run: ctest --test-dir build/vs2026 -C Release --output-on-failure
+        run: |
+          if ('${{ matrix.simd }}' -like 'AVX512*') {
+            Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class CpuCheck { [DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint feature); }'
+            # PF_AVX512F_INSTRUCTIONS_AVAILABLE = 41
+            if (-not [CpuCheck]::IsProcessorFeaturePresent(41)) {
+              Write-Host 'Skipping test execution for AVX-512 build on a non-AVX-512 runner CPU.'
+              exit 0
+            }
+          }
+          ctest --test-dir build/vs2026 -C Release --output-on-failure
 
       - name: Install NSIS
         shell: pwsh
@@ -72,36 +93,56 @@ jobs:
 
       - name: Build installer and portable release artifacts
         shell: pwsh
-        run: cmake --build --preset release-artifacts
+        run: |
+          cmake --build --preset release-artifacts
+          $version = '${{ steps.meta.outputs.version }}'
+          $suffix = '${{ matrix.suffix }}'
+          if ($suffix) {
+            Move-Item -Force "dist/EqualizerAPO-VST3-$version-setup.exe" "dist/EqualizerAPO-VST3-$version$suffix-setup.exe"
+            Move-Item -Force "dist/EqualizerAPO-VST3-$version.zip" "dist/EqualizerAPO-VST3-$version$suffix.zip"
+          }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.simd }}
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: release-assets
+          merge-multiple: true
 
       - name: Generate SHA-256 checksums
         shell: pwsh
         run: |
-          $files = @(
-            "dist/EqualizerAPO-VST3-${{ steps.meta.outputs.version }}-setup.exe",
-            "dist/EqualizerAPO-VST3-${{ steps.meta.outputs.version }}.zip"
-          ) | Where-Object { Test-Path -LiteralPath $_ }
+          $files = Get-ChildItem -LiteralPath 'release-assets' -File | Sort-Object Name
           if (-not $files) {
-            throw 'No release artifacts were found in dist/.'
+            throw 'No release artifacts were downloaded.'
           }
           $lines = foreach ($file in $files) {
-            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $(Split-Path -Leaf $file)"
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
           }
-          $lines | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+          $lines | Set-Content -LiteralPath 'release-assets/SHA256SUMS.txt' -Encoding ascii
 
       - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = '${{ steps.meta.outputs.tag }}'
-          $version = '${{ steps.meta.outputs.version }}'
-          $assets = @(
-            "dist/EqualizerAPO-VST3-$version-setup.exe",
-            "dist/EqualizerAPO-VST3-$version.zip",
-            "dist/SHA256SUMS.txt"
-          ) | Where-Object { Test-Path -LiteralPath $_ }
+          $tag = '${{ needs.build.outputs.tag }}'
+          $assets = (Get-ChildItem -LiteralPath 'release-assets' -File | Sort-Object Name).FullName
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {

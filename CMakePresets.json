@@ -29,7 +29,7 @@
         "Qt6_ROOT": "${sourceDir}/.deps/Qt/6.7.2/msvc2019_64",
         "VCPKG_MANIFEST_INSTALL": true,
         "VCPKG_TARGET_TRIPLET": "x64-windows",
-        "EAPO_SIMD": "BASELINE",
+        "EAPO_SIMD": "AVX2",
         "EAPO_BUILD_BENCHMARK": false,
         "EAPO_BUILD_UPDATE_CHECKER": false
       }
